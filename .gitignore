@@ -15,6 +15,7 @@ data/
 finetune_backbone_results/
 history/
 results_ltdetr_experiment/
+finetune_backbone_results_v6/
 
 # Models (обученные модели весят много)
 models/

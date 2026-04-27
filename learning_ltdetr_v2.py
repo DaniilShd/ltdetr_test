@@ -54,7 +54,7 @@ class Config:
     data_paths = {
         'original': Path("./data/original"),
         'augmented': Path("./data/augmented"),
-        'synthetic': Path("./data/synthetic"),
+        'synthetic': Path("./data/synthetic_v1"),
     }
     
     num_classes = 4
