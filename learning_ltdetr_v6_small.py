@@ -131,7 +131,7 @@ class Config:
     # Пути к данным
     data_paths = {
         'original': Path("./data/original"),
-        'synthetic': Path("./data/synthetic_v4"),
+        'synthetic': Path("./data/synthetic_v5"),
     }
     
     # Фиксированные пути для валидации и теста (ВСЕГДА реальные данные)

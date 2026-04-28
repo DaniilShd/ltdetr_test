@@ -1,24 +1,7 @@
 #!/usr/bin/env python3
 """
-================================================================================
-ДОКАЗАТЕЛЬСТВО ПОЛЬЗЫ СИНТЕТИКИ: 3 КЛЮЧЕВЫХ ЭКСПЕРИМЕНТА
-================================================================================
-
-ГИПОТЕЗА: Синтетические данные улучшают детекцию дефектов.
-
-ЭКСПЕРИМЕНТЫ:
-  A. BASELINE:     LT-DETR только на original (1283 изображения)
-  B. PROXY FT:     Бэкбон дообучается на original+synthetic (multilabel)
-                    LT-DETR на original
-  C. MIXED TRAIN:  LT-DETR на original+synthetic (прямое смешивание)
-                    Бэкбон стандартный/frozen
-
-ОЖИДАЕМЫЙ РЕЗУЛЬТАТ:
-  C > A — синтетика помогает при обучении детектора
-  B > A — синтетика помогает при адаптации бэкбона
-  C > B — прямое использование синтетики эффективнее прокси-дообучения
-
-================================================================================
+МАГИСТЕРСКАЯ ДИССЕРТАЦИЯ: ПРОКСИ-ОБУЧЕНИЕ LT-DETR
+ВЕРСИЯ V6 — ТОЛЬКО ORIGINAL И SYNTHETIC
 """
 
 import torch
@@ -38,35 +21,31 @@ import warnings
 import shutil
 import traceback
 import copy
+from typing import Dict, List, Tuple, Optional
 from torchvision.ops import box_iou
 warnings.filterwarnings('ignore')
 
 import lightly_train
 from config import config as main_config
 
-
+# ================= CONFIG =================
 class Config:
-    """Конфигурация для проверки пользы синтетики."""
-    
     backbone_name = 'facebook/dinov2-small'
     device = "cuda" if torch.cuda.is_available() else "cpu"
     image_size = 224
     
-    # Параметры прокси-дообучения (для эксперимента B)
     finetune_epochs = 2
     finetune_lr = 1e-4
     finetune_batch_size = 16
     unfreeze_blocks = 1
     early_stopping_patience = 1
     
-    # Параметры обучения LT-DETR
     max_steps = 2000
     val_every_steps = 400
     
-    # Пути к данным
     data_paths = {
         'original': Path("./data/original"),
-        'synthetic': Path("./data/synthetic_v4"),
+        'synthetic': Path("./data/synthetic_v8"),
     }
     
     val_path = Path("./data/original/val")
@@ -80,29 +59,12 @@ class Config:
         3: "defect_type_4"
     }
     
-    # ТРИ КЛЮЧЕВЫХ ЭКСПЕРИМЕНТА
-    experiments = {
-        'A_baseline_real_only': {
-            'backbone_finetune': None,          # Frozen backbone
-            'ltdetr_train_sources': ['original'] # LT-DETR только на real
-        },
-        'B_proxy_ft_real+synthetic': {
-            'backbone_finetune': ['original', 'synthetic'],  # Proxy FT на смеси
-            'ltdetr_train_sources': ['original']              # LT-DETR только на real
-        },
-        'C_mixed_train_real+synthetic': {
-            'backbone_finetune': None,                        # Frozen backbone
-            'ltdetr_train_sources': ['original', 'synthetic'] # LT-DETR на смеси!
-        },
-    }
-    
     seed = 42
-    results_dir = Path("./synthetic_benefit_results")
+    results_dir = Path("./finetune_backbone_results_v11")
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
 config = Config()
 
-# Seed
 random.seed(config.seed)
 np.random.seed(config.seed)
 torch.manual_seed(config.seed)
@@ -112,12 +74,9 @@ if torch.cuda.is_available():
 config.results_dir.mkdir(exist_ok=True)
 
 
-# ================= ДАТАСЕТ ДЛЯ ПРОКСИ-ДООБУЧЕНИЯ (ТОЛЬКО ДЛЯ ЭКСП. B) =================
+# ================= ДАТАСЕТ =================
 class MultilabelFinetuneDataset(Dataset):
-    """Датасет для мультилейбл классификации (как в v6)."""
-    
-    def __init__(self, data_sources: list, data_paths: dict, num_classes: int, 
-                 split: str = 'train'):
+    def __init__(self, data_sources: list, data_paths: dict, num_classes: int, split: str = 'train'):
         self.samples = []
         self.num_classes = num_classes
         self.split = split
@@ -129,14 +88,18 @@ class MultilabelFinetuneDataset(Dataset):
             for source in data_sources:
                 data_path = data_paths[source] / "train"
                 self._load_split(data_path, source)
+        
+        print(f"   [{split}] Loaded {len(self.samples)} images")
     
     def _load_split(self, data_path: Path, source: str = None):
         images_dir = data_path / "images"
         labels_dir = data_path / "labels"
         
         if not images_dir.exists():
+            print(f"⚠️  {images_dir} not found, skipping")
             return
         
+        count = 0
         for img_path in sorted(images_dir.glob("*")):
             if img_path.suffix.lower() not in ['.jpg', '.jpeg', '.png']:
                 continue
@@ -161,8 +124,13 @@ class MultilabelFinetuneDataset(Dataset):
                 self.samples.append({
                     'img_path': img_path,
                     'multilabel': multilabel,
+                    'num_objects': len(classes_present),
                     'source': source or 'original'
                 })
+                count += 1
+        
+        source_str = f"{source}/" if source else ""
+        print(f"   {source_str}{data_path.name}: {count} images")
     
     def __len__(self):
         return len(self.samples)
@@ -174,14 +142,14 @@ class MultilabelFinetuneDataset(Dataset):
             image = image.resize((config.image_size, config.image_size), Image.BILINEAR)
             inputs = self.processor(images=image, return_tensors="pt")
             return inputs.pixel_values.squeeze(0), sample['multilabel']
-        except:
+        except Exception as e:
+            print(f"⚠️  Error loading {sample['img_path']}: {e}")
             dummy = torch.zeros(3, config.image_size, config.image_size)
             return dummy, sample['multilabel']
 
 
+# ================= МОДЕЛЬ =================
 class MultilabelDINOv2(nn.Module):
-    """DINOv2 с мультилейбл головой."""
-    
     def __init__(self, model_name: str, num_classes: int, unfreeze_blocks: int = 1):
         super().__init__()
         self.backbone = AutoModel.from_pretrained(model_name)
@@ -210,18 +178,23 @@ class MultilabelDINOv2(nn.Module):
         
         for p in self.class_head.parameters():
             p.requires_grad = True
+        
+        total = sum(p.numel() for p in self.parameters())
+        trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        print(f"   Params: {total:,} total | {trainable:,} trainable ({trainable/total*100:.1f}%)")
     
     def forward(self, pixel_values):
         out = self.backbone(pixel_values)
-        return self.class_head(out.pooler_output)
+        features = out.pooler_output
+        return self.class_head(features)
     
     def save_backbone(self, path: Path):
         torch.save(self.backbone.state_dict(), path)
+        print(f"   ✓ Backbone saved to: {path}")
 
 
+# ================= ТРЕНЕР =================
 class MultilabelTrainer:
-    """Тренер для прокси-задачи."""
-    
     def __init__(self, model, device, lr=1e-4, epochs=10, early_stopping_patience=2):
         self.model = model.to(device)
         self.device = device
@@ -230,6 +203,7 @@ class MultilabelTrainer:
         
         backbone_params = []
         head_params = []
+        
         for name, param in model.named_parameters():
             if param.requires_grad:
                 if 'class_head' in name:
@@ -241,16 +215,21 @@ class MultilabelTrainer:
             {'params': backbone_params, 'lr': lr * 0.1},
             {'params': head_params, 'lr': lr}
         ])
+        
+        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(self.optimizer, T_max=epochs)
         self.criterion = nn.BCEWithLogitsLoss()
         self.best_val_loss = float('inf')
         self.best_state = None
     
-    def train_epoch(self, train_loader):
+    def train_epoch(self, train_loader, epoch):
         self.model.train()
         total_loss = 0
-        for pixel_values, multilabels in train_loader:
+        
+        pbar = tqdm(train_loader, desc=f"   Epoch {epoch+1}/{self.epochs}")
+        for pixel_values, multilabels in pbar:
             pixel_values = pixel_values.to(self.device)
             multilabels = multilabels.to(self.device)
+            
             logits = self.model(pixel_values)
             loss = self.criterion(logits, multilabels)
             
@@ -258,52 +237,66 @@ class MultilabelTrainer:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
             self.optimizer.step()
+            
             total_loss += loss.item()
+            pbar.set_postfix({'loss': f'{loss.item():.4f}'})
+        
+        self.scheduler.step()
         return total_loss / len(train_loader)
     
     def validate_epoch(self, val_loader):
         self.model.eval()
         total_loss = 0
+        num_batches = 0
+        
         with torch.no_grad():
             for pixel_values, multilabels in val_loader:
                 pixel_values = pixel_values.to(self.device)
                 multilabels = multilabels.to(self.device)
+                
                 logits = self.model(pixel_values)
                 loss = self.criterion(logits, multilabels)
                 total_loss += loss.item()
-        return total_loss / len(val_loader) if len(val_loader) > 0 else float('inf')
+                num_batches += 1
+        
+        return total_loss / num_batches if num_batches > 0 else float('inf')
     
     def fit(self, train_loader, val_loader=None):
         patience_counter = 0
+        
         for epoch in range(self.epochs):
-            train_loss = self.train_epoch(train_loader)
+            train_loss = self.train_epoch(train_loader, epoch)
+            
             if val_loader:
                 val_loss = self.validate_epoch(val_loader)
+                
                 if val_loss < self.best_val_loss:
                     self.best_val_loss = val_loss
                     self.best_state = copy.deepcopy(self.model.state_dict())
                     patience_counter = 0
+                    print(f"   ✓ Best model! val_loss={val_loss:.4f}")
                 else:
                     patience_counter += 1
                     if patience_counter >= self.early_stopping_patience:
+                        print(f"   ⏹ Early stopping at epoch {epoch+1}")
                         break
+                
+                print(f"   Train loss: {train_loss:.4f} | Val loss: {val_loss:.4f}")
             else:
                 if train_loss < self.best_val_loss:
                     self.best_val_loss = train_loss
                     self.best_state = copy.deepcopy(self.model.state_dict())
+                    print(f"   ✓ Best model! train_loss={train_loss:.4f}")
         
         if self.best_state is not None:
             self.model.load_state_dict(self.best_state)
+            print(f"   ✓ Loaded best model (loss={self.best_val_loss:.4f})")
+        
         return self.model
 
 
 # ================= ПОДГОТОВКА ДАННЫХ ДЛЯ LT-DETR =================
 def prepare_lightly_dataset(base_dir: Path, train_sources: list, config):
-    """Подготавливает данные для LightlyTrain.
-    
-    КЛЮЧЕВОЕ ОТЛИЧИЕ: train_sources определяет, какие данные 
-    используются для обучения детектора!
-    """
     if base_dir.exists():
         shutil.rmtree(base_dir)
     
@@ -311,32 +304,31 @@ def prepare_lightly_dataset(base_dir: Path, train_sources: list, config):
         (base_dir / split / "images").mkdir(parents=True, exist_ok=True)
         (base_dir / split / "labels").mkdir(parents=True, exist_ok=True)
     
-    # TRAIN: зависит от эксперимента!
-    print(f"   LT-DETR train sources: {train_sources}")
+    print(f"   Train sources: {train_sources}")
     for source in train_sources:
         src_dir = config.data_paths[source] / "train"
         _copy_split(src_dir, base_dir / "train")
     
     train_imgs = len(list((base_dir / 'train' / 'images').glob('*')))
-    print(f"   Training images for LT-DETR: {train_imgs}")
+    print(f"   Training images: {train_imgs}")
     
-    # VAL: всегда реальные
+    print(f"   Val source: data/original/val (real data only)")
     _copy_split(config.val_path, base_dir / "val")
     val_imgs = len(list((base_dir / 'val' / 'images').glob('*')))
     print(f"   Validation images: {val_imgs}")
     
-    # TEST: всегда реальные
+    print(f"   Test source: data/original/test (real data only)")
     _copy_split(config.test_path, base_dir / "test")
     test_imgs = len(list((base_dir / 'test' / 'images').glob('*')))
     print(f"   Test images: {test_imgs}")
 
 
 def _copy_split(src_dir: Path, dst_dir: Path):
-    """Копирует изображения и метки."""
     src_images = src_dir / "images"
     src_labels = src_dir / "labels"
     
     if not src_images.exists():
+        print(f"⚠️  {src_images} not found")
         return
     
     for img_file in src_images.glob("*"):
@@ -350,7 +342,6 @@ def _copy_split(src_dir: Path, dst_dir: Path):
 
 
 def create_data_yaml(dataset_path: Path, output_path: Path, num_classes: int, class_names: dict):
-    """Создаёт data.yaml."""
     data_config = {
         'format': 'yolo',
         'path': str(dataset_path.absolute()),
@@ -368,11 +359,14 @@ def create_data_yaml(dataset_path: Path, output_path: Path, num_classes: int, cl
     return output_path
 
 
-# ================= ОЦЕНКА МОДЕЛИ =================
+# ================= ОЦЕНКА =================
 def evaluate_lightly_model(model, test_path: Path, conf_threshold: float = 0.25):
-    """Оценка на тесте."""
     images_dir = test_path / "images"
     labels_dir = test_path / "labels"
+    
+    if not images_dir.exists():
+        print(f"❌ Test images not found: {images_dir}")
+        return {'mAP@50': 0.0, 'mAP@75': 0.0}
     
     all_preds = []
     all_gts = []
@@ -387,7 +381,8 @@ def evaluate_lightly_model(model, test_path: Path, conf_threshold: float = 0.25)
         try:
             with torch.no_grad():
                 results = model.predict(str(img_path))
-        except:
+        except Exception as e:
+            print(f"⚠️  Error predicting {img_path.name}: {e}")
             continue
         
         if isinstance(results, dict):
@@ -419,20 +414,25 @@ def evaluate_lightly_model(model, test_path: Path, conf_threshold: float = 0.25)
                         parts = line.strip().split()
                         if len(parts) < 5:
                             continue
+                        
                         cls = int(float(parts[0]))
                         xc, yc, w, h = map(float, parts[1:5])
+                        
                         x1 = max(0, (xc - w/2) * img_w)
                         y1 = max(0, (yc - h/2) * img_h)
                         x2 = min(img_w, (xc + w/2) * img_w)
                         y2 = min(img_h, (yc + h/2) * img_h)
+                        
                         if x2 > x1 and y2 > y1:
                             all_gts.append({
                                 'image_id': img_path.stem,
                                 'bbox': [x1, y1, x2, y2],
                                 'class': cls
                             })
-            except:
+            except Exception as e:
                 continue
+    
+    print(f"   Predictions: {len(all_preds)}, Ground truth: {len(all_gts)}")
     
     if len(all_preds) == 0 or len(all_gts) == 0:
         return {'mAP@50': 0.0, 'mAP@75': 0.0}
@@ -448,11 +448,12 @@ def evaluate_lightly_model(model, test_path: Path, conf_threshold: float = 0.25)
     return {
         'mAP@50': float(np.mean(all_aps[0.5])),
         'mAP@75': float(np.mean(all_aps[0.75])),
+        'num_predictions': len(all_preds),
+        'num_ground_truth': len(all_gts)
     }
 
 
 def _compute_ap_for_class(preds, gts, cls, iou_threshold):
-    """AP для одного класса."""
     cls_preds = [p for p in preds if p['class'] == cls]
     cls_gts = [g for g in gts if g['class'] == cls]
     
@@ -503,223 +504,197 @@ def _compute_ap_for_class(preds, gts, cls, iou_threshold):
 # ================= MAIN =================
 def main():
     print("=" * 80)
-    print("🎯 ДОКАЗАТЕЛЬСТВО ПОЛЬЗЫ СИНТЕТИКИ: 3 ЭКСПЕРИМЕНТА")
+    print("🔬 ПРОКСИ-ОБУЧЕНИЕ БЭКБОНА DINOv2 ДЛЯ LT-DETR")
+    print("   ТОЛЬКО ORIGINAL И SYNTHETIC ДАННЫЕ")
     print("=" * 80)
-    print(f"📋 A: Baseline (только real)")
-    print(f"📋 B: Proxy FT бэкбона на real+synthetic")
-    print(f"📋 C: Смешанное обучение LT-DETR на real+synthetic")
-    print(f"📋 Тест ВСЕГДА на original/test")
+    print(f"📋 Backbone: {config.backbone_name}")
+    print(f"📋 Device: {config.device}")
+    print(f"📋 Train sources: original + synthetic")
+    print(f"📋 Validation: ALWAYS data/original/val")
+    print(f"📋 Test: ALWAYS data/original/test")
     
-    all_results = []
+    print("\n📂 Checking data...")
+    for name, path in config.data_paths.items():
+        train_imgs = path / "train" / "images"
+        if train_imgs.exists():
+            print(f"   ✓ {name}/train: {len(list(train_imgs.glob('*')))} images")
+        else:
+            print(f"   ⚠️  {name}/train: NOT FOUND")
     
-    for exp_name, exp_config in config.experiments.items():
-        print(f"\n{'=' * 70}")
-        print(f"📋 ЭКСПЕРИМЕНТ {exp_name}")
-        print(f"   Backbone: {'Proxy FT на ' + '+'.join(exp_config['backbone_finetune']) if exp_config['backbone_finetune'] else 'FROZEN'}")
-        print(f"   LT-DETR train: {'+'.join(exp_config['ltdetr_train_sources'])}")
-        print(f"{'=' * 70}")
+    val_imgs = config.val_path / "images"
+    test_imgs = config.test_path / "images"
+    print(f"   ✓ val (real): {len(list(val_imgs.glob('*'))) if val_imgs.exists() else 'NOT FOUND'} images")
+    print(f"   ✓ test (real): {len(list(test_imgs.glob('*'))) if test_imgs.exists() else 'NOT FOUND'} images")
+    
+    # Только одна стратегия: original + synthetic
+    train_sources = ['original', 'synthetic']
+    strategy_name = 'original+synthetic'
+    
+    print(f"\n{'=' * 70}")
+    print(f"📋 TRAIN DATA: {train_sources}")
+    print(f"   Val data: data/original/val (FIXED)")
+    print(f"   Test data: data/original/test (FIXED)")
+    print(f"{'=' * 70}")
+    
+    try:
+        # ШАГ 1: ДООБУЧЕНИЕ БЭКБОНА
+        print("\n[1/4] Finetuning backbone on original + synthetic...")
         
+        dino = MultilabelDINOv2(
+            config.backbone_name,
+            config.num_classes,
+            unfreeze_blocks=config.unfreeze_blocks
+        ).to(config.device)
+        
+        train_dataset = MultilabelFinetuneDataset(
+            data_sources=train_sources,
+            data_paths=config.data_paths,
+            num_classes=config.num_classes,
+            split='train'
+        )
+        
+        val_dataset = MultilabelFinetuneDataset(
+            data_sources=['original'],
+            data_paths=config.data_paths,
+            num_classes=config.num_classes,
+            split='val'
+        )
+        
+        print(f"   Train: {len(train_dataset)} images")
+        print(f"   Val (real): {len(val_dataset)} images")
+        
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=config.finetune_batch_size,
+            shuffle=True,
+            collate_fn=lambda x: (torch.stack([i[0] for i in x]), torch.stack([i[1] for i in x]))
+        )
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=config.finetune_batch_size,
+            shuffle=False,
+            collate_fn=lambda x: (torch.stack([i[0] for i in x]), torch.stack([i[1] for i in x]))
+        )
+        
+        trainer = MultilabelTrainer(
+            dino, config.device,
+            lr=config.finetune_lr,
+            epochs=config.finetune_epochs,
+            early_stopping_patience=config.early_stopping_patience
+        )
+        
+        dino = trainer.fit(train_loader, val_loader)
+        
+        backbone_weights_path = config.results_dir / f"backbone_{strategy_name}.pth"
+        dino.save_backbone(backbone_weights_path)
+        
+        del dino, train_dataset, val_dataset, train_loader, val_loader, trainer
+        torch.cuda.empty_cache()
+        
+        # ШАГ 2: ПОДГОТОВКА ДАННЫХ ДЛЯ LT-DETR
+        print("\n[2/4] Preparing dataset for LT-DETR...")
+        
+        temp_dir = config.results_dir / f"dataset_{strategy_name}"
+        prepare_lightly_dataset(temp_dir, train_sources, config)
+        
+        # ШАГ 3: ОБУЧЕНИЕ LT-DETR
+        print("\n[3/4] Training LT-DETR...")
+        
+        out_dir = config.results_dir / f"ltdetr_{strategy_name}"
+        data_yaml_path = out_dir / "data.yaml"
+        create_data_yaml(temp_dir, data_yaml_path, config.num_classes, config.class_names)
+        
+        precision = "bf16-mixed" if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else "16-mixed"
+        
+        train_params = {
+            "out": str(out_dir.absolute()),
+            "model": main_config.model_name,
+            "data": str(data_yaml_path.absolute()),
+            "seed": config.seed,
+            "precision": precision,
+            "steps": config.max_steps,
+            "overwrite": True,
+            "batch_size": 4,
+            "model_args": {
+                "lr": 0.0001,
+                "backbone_freeze": False,
+                "backbone_lr_factor": 0.1,
+                "backbone_weights": str(backbone_weights_path.absolute()),
+            },
+            "logger_args": {
+                "val_every_num_steps": config.val_every_steps,
+            },
+            "save_checkpoint_args": {
+                "save_best": True,
+                "save_last": True,
+            },
+        }
+        
+        print(f"   🔄 Using finetuned backbone: {backbone_weights_path.name}")
+        
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with open(out_dir / "train_config.yaml", 'w') as f:
+            yaml.dump(train_params, f, default_flow_style=False)
+        
+        start_time = datetime.now()
+        lightly_train.train_object_detection(**train_params)
+        training_time = (datetime.now() - start_time).total_seconds() / 3600
+        
+        # ШАГ 4: ОЦЕНКА НА ТЕСТЕ
+        print("\n[4/4] Evaluating on test set (real data only)...")
+        
+        best_model_path = None
+        for p in [out_dir / "exported_models" / "exported_best.pt",
+                   out_dir / "exported_models" / "exported_last.pt"]:
+            if p.exists():
+                best_model_path = p
+                break
+        
+        if best_model_path is None:
+            raise FileNotFoundError(f"No exported model found in {out_dir}")
+        
+        model = lightly_train.load_model(str(best_model_path))
+        
+        print(f"📊 Testing on: {config.test_path}")
+        metrics = evaluate_lightly_model(model, config.test_path)
+        
+        result = {
+            'strategy': strategy_name,
+            'train_sources': train_sources,
+            'val_source': 'data/original/val (fixed)',
+            'test_source': 'data/original/test (fixed)',
+            'backbone_finetuned': True,
+            'test_metrics': metrics,
+            'training_time_hours': round(training_time, 3),
+            'model_path': str(best_model_path),
+            'timestamp': datetime.now().isoformat(),
+            'status': 'completed'
+        }
+        
+        with open(out_dir / "metrics.json", 'w') as f:
+            json.dump(result, f, indent=2, default=str)
+        
+        print(f"\n{'─' * 50}")
+        print(f"📊 Results for {strategy_name}:")
+        print(f"   mAP@50: {metrics.get('mAP@50', 0):.4f}")
+        print(f"   mAP@75: {metrics.get('mAP@75', 0):.4f}")
+        print(f"   Training time: {training_time:.2f}h")
+        print(f"{'─' * 50}")
+        
+        print(f"\n💾 Results saved to: {out_dir / 'metrics.json'}")
+        
+        del model
+        torch.cuda.empty_cache()
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        
+    except Exception as e:
+        print(f"\n❌ Error: {e}")
+        traceback.print_exc()
         try:
-            # ===== ШАГ 1: ПРОКСИ-ДООБУЧЕНИЕ (только для B) =====
-            backbone_weights_path = None
-            
-            if exp_config['backbone_finetune']:
-                print(f"\n[1/4] Proxy finetuning backbone on {exp_config['backbone_finetune']}...")
-                
-                dino = MultilabelDINOv2(
-                    config.backbone_name,
-                    config.num_classes,
-                    unfreeze_blocks=config.unfreeze_blocks
-                ).to(config.device)
-                
-                train_dataset = MultilabelFinetuneDataset(
-                    data_sources=exp_config['backbone_finetune'],
-                    data_paths=config.data_paths,
-                    num_classes=config.num_classes,
-                    split='train'
-                )
-                
-                val_dataset = MultilabelFinetuneDataset(
-                    data_sources=['original'],
-                    data_paths=config.data_paths,
-                    num_classes=config.num_classes,
-                    split='val'
-                )
-                
-                train_loader = DataLoader(train_dataset, batch_size=config.finetune_batch_size,
-                    shuffle=True,
-                    collate_fn=lambda x: (torch.stack([i[0] for i in x]), 
-                                         torch.stack([i[1] for i in x])))
-                val_loader = DataLoader(val_dataset, batch_size=config.finetune_batch_size,
-                    shuffle=False,
-                    collate_fn=lambda x: (torch.stack([i[0] for i in x]), 
-                                         torch.stack([i[1] for i in x])))
-                
-                trainer = MultilabelTrainer(dino, config.device,
-                    lr=config.finetune_lr, epochs=config.finetune_epochs,
-                    early_stopping_patience=config.early_stopping_patience)
-                dino = trainer.fit(train_loader, val_loader)
-                
-                backbone_weights_path = config.results_dir / f"backbone_{exp_name}.pth"
-                dino.save_backbone(backbone_weights_path)
-                
-                del dino, train_dataset, val_dataset, train_loader, val_loader, trainer
-                torch.cuda.empty_cache()
-            else:
-                print(f"\n[1/4] Using frozen backbone...")
-            
-            # ===== ШАГ 2: ПОДГОТОВКА ДАННЫХ ДЛЯ LT-DETR =====
-            print(f"\n[2/4] Preparing LT-DETR dataset...")
-            
-            temp_dir = config.results_dir / f"dataset_{exp_name}"
-            prepare_lightly_dataset(temp_dir, exp_config['ltdetr_train_sources'], config)
-            
-            # ===== ШАГ 3: ОБУЧЕНИЕ LT-DETR =====
-            print(f"\n[3/4] Training LT-DETR...")
-            
-            out_dir = config.results_dir / f"ltdetr_{exp_name}"
-            data_yaml_path = out_dir / "data.yaml"
-            create_data_yaml(temp_dir, data_yaml_path, config.num_classes, config.class_names)
-            
-            precision = "bf16-mixed" if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else "16-mixed"
-            
-            train_params = {
-                "out": str(out_dir.absolute()),
-                "model": main_config.model_name,
-                "data": str(data_yaml_path.absolute()),
-                "seed": config.seed,
-                "precision": precision,
-                "steps": config.max_steps,
-                "overwrite": True,
-                "batch_size": 4,
-                "model_args": {
-                    "lr": 0.0001,
-                    "backbone_freeze": False,
-                    "backbone_lr_factor": 0.1,
-                },
-                "logger_args": {
-                    "val_every_num_steps": config.val_every_steps,
-                },
-                "save_checkpoint_args": {
-                    "save_best": True,
-                    "save_last": True,
-                },
-            }
-            
-            if backbone_weights_path is not None and backbone_weights_path.exists():
-                train_params["model_args"]["backbone_weights"] = str(backbone_weights_path.absolute())
-                print(f"   🔄 Using finetuned backbone: {backbone_weights_path.name}")
-            else:
-                train_params["model_args"]["backbone_freeze"] = True
-                print(f"   ❄️  Using frozen backbone")
-            
-            out_dir.mkdir(parents=True, exist_ok=True)
-            with open(out_dir / "train_config.yaml", 'w') as f:
-                yaml.dump(train_params, f, default_flow_style=False)
-            
-            start_time = datetime.now()
-            lightly_train.train_object_detection(**train_params)
-            training_time = (datetime.now() - start_time).total_seconds() / 3600
-            
-            # ===== ШАГ 4: ОЦЕНКА =====
-            print(f"\n[4/4] Evaluating on test set...")
-            
-            best_model_path = None
-            for p in [out_dir / "exported_models" / "exported_best.pt",
-                       out_dir / "exported_models" / "exported_last.pt"]:
-                if p.exists():
-                    best_model_path = p
-                    break
-            
-            if best_model_path is None:
-                raise FileNotFoundError(f"No exported model found")
-            
-            model = lightly_train.load_model(str(best_model_path))
-            metrics = evaluate_lightly_model(model, config.test_path)
-            
-            result = {
-                'experiment': exp_name,
-                'backbone': 'finetuned' if exp_config['backbone_finetune'] else 'frozen',
-                'ltdetr_train_data': '+'.join(exp_config['ltdetr_train_sources']),
-                'num_train_images': len(list((temp_dir / 'train' / 'images').glob('*'))),
-                'test_metrics': metrics,
-                'training_time_hours': round(training_time, 3),
-                'status': 'completed'
-            }
-            
-            all_results.append(result)
-            
-            with open(out_dir / "metrics.json", 'w') as f:
-                json.dump(result, f, indent=2, default=str)
-            
-            print(f"\n📊 {exp_name}: mAP@50={metrics['mAP@50']:.4f}, mAP@75={metrics['mAP@75']:.4f}")
-            
-            del model
             torch.cuda.empty_cache()
             shutil.rmtree(temp_dir, ignore_errors=True)
-            
-        except Exception as e:
-            print(f"\n❌ Error in {exp_name}: {e}")
-            traceback.print_exc()
-            try:
-                torch.cuda.empty_cache()
-                if 'temp_dir' in locals():
-                    shutil.rmtree(temp_dir, ignore_errors=True)
-            except:
-                pass
-            continue
-    
-    # ===== ФИНАЛЬНЫЙ АНАЛИЗ =====
-    print("\n" + "=" * 80)
-    print("📊 РЕЗУЛЬТАТЫ: ДОКАЗАТЕЛЬСТВО ПОЛЬЗЫ СИНТЕТИКИ")
-    print("=" * 80)
-    
-    if all_results:
-        print(f"\n{'Эксперимент':<35} {'Данные LT-DETR':<20} {'mAP@50':<10} {'mAP@75':<10}")
-        print("-" * 80)
-        
-        for r in all_results:
-            metrics = r['test_metrics']
-            print(f"{r['experiment']:<35} {r['ltdetr_train_data']:<20} "
-                  f"{metrics['mAP@50']:<10.4f} {metrics['mAP@75']:<10.4f}")
-        
-        # Находим baseline (A)
-        baseline = next((r for r in all_results if r['experiment'] == 'A_baseline_real_only'), None)
-        
-        if baseline:
-            baseline_map50 = baseline['test_metrics']['mAP@50']
-            baseline_map75 = baseline['test_metrics']['mAP@75']
-            
-            print(f"\n📈 ПРИРОСТ ОТНОСИТЕЛЬНО BASELINE (только real):")
-            print(f"{'Эксперимент':<35} {'ΔmAP@50':<12} {'ΔmAP@75':<12} {'Вывод':<30}")
-            print("-" * 90)
-            
-            for r in all_results:
-                if r['experiment'] != 'A_baseline_real_only':
-                    metrics = r['test_metrics']
-                    delta50 = metrics['mAP@50'] - baseline_map50
-                    delta75 = metrics['mAP@75'] - baseline_map75
-                    
-                    if r['experiment'] == 'B_proxy_ft_real+synthetic':
-                        conclusion = "Синтетика помогает бэкбону"
-                    elif r['experiment'] == 'C_mixed_train_real+synthetic':
-                        conclusion = "Синтетика помогает детектору"
-                    else:
-                        conclusion = ""
-                    
-                    print(f"{r['experiment']:<35} {delta50:+.4f}       {delta75:+.4f}       {conclusion:<30}")
-            
-            print(f"\n🎯 КЛЮЧЕВОЙ ВЫВОД:")
-            print(f"   Если C > A: синтетика напрямую улучшает детекцию")
-            print(f"   Если B > A: синтетика улучшает бэкбон через прокси-задачу")
-            print(f"   Если C > B: прямое использование синтетики эффективнее прокси")
-        
-        results_path = config.results_dir / f"final_results_{config.timestamp}.json"
-        with open(results_path, 'w') as f:
-            json.dump(all_results, f, indent=2, default=str)
-        print(f"\n💾 Результаты сохранены в: {results_path}")
-    else:
-        print("❌ Нет результатов.")
+        except:
+            pass
 
 
 if __name__ == "__main__":
